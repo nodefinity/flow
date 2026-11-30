@@ -19,6 +19,10 @@ export default {
     clear: '清除 Token',
     clearTitle: '清除 API Token？',
     clearDescription: '清除后，需要重新配置 Token 才能使用 AI 功能。',
+    ttsPlaceholder: '输入 Fish Audio API Key',
+    ttsDescription: '用于 AI 主播口播语音合成（默认 s2.1-pro-free），仅保存在本设备安全存储中。',
+    ttsClearTitle: '清除 Fish Audio API Key？',
+    ttsClearDescription: '清除后，电台将回退为纯音乐模式，不再播报 AI 主播语音。',
   },
   appearance: {
     title: '外观',

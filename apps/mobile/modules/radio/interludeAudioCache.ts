@@ -13,15 +13,23 @@ const mediaTypeExtensions: Record<string, string> = {
   'audio/x-wav': 'wav',
 }
 
+function getCacheDirectory() {
+  return new Directory(Paths.cache, CACHE_DIRECTORY_NAME)
+}
+
+function normalizeMediaType(mediaType: string) {
+  return mediaType.split(';')[0]?.trim().toLocaleLowerCase() ?? ''
+}
+
 export const interludeAudioCache: InterludeAudioCache = {
   async materialize({ audio, cacheKey, signal }) {
     throwIfAborted(signal)
 
-    const extension = mediaTypeExtensions[audio.mediaType.toLocaleLowerCase()]
+    const extension = mediaTypeExtensions[normalizeMediaType(audio.mediaType)]
     if (!extension)
       throw new Error(`Unsupported TTS media type: ${audio.mediaType}`)
 
-    const directory = new Directory(Paths.cache, CACHE_DIRECTORY_NAME)
+    const directory = getCacheDirectory()
     directory.create({ idempotent: true, intermediates: true })
 
     const safeCacheKey = cacheKey.replaceAll(/[^\w-]/g, '_')
@@ -30,7 +38,7 @@ export const interludeAudioCache: InterludeAudioCache = {
     file.write(audio.bytes)
 
     if (signal?.aborted) {
-      file.delete()
+      safeDeleteFile(file)
       throwAbortError()
     }
 
@@ -38,10 +46,45 @@ export const interludeAudioCache: InterludeAudioCache = {
   },
 
   async remove(uri) {
-    const file = new File(uri)
+    if (!uri)
+      return
+
+    try {
+      safeDeleteFile(new File(uri))
+    }
+    catch {
+      // Idempotent cleanup: ignore missing or malformed URIs.
+    }
+  },
+}
+
+export async function clearInterludeAudioCache(options?: {
+  keepUris?: ReadonlySet<string>
+}): Promise<void> {
+  try {
+    const directory = getCacheDirectory()
+    if (!directory.exists)
+      return
+
+    const keepUris = options?.keepUris
+    for (const entry of directory.list()) {
+      if (entry instanceof File && !keepUris?.has(entry.uri))
+        safeDeleteFile(entry)
+    }
+  }
+  catch {
+    // Cache cleanup is best-effort and must never interrupt playback.
+  }
+}
+
+function safeDeleteFile(file: File) {
+  try {
     if (file.exists)
       file.delete()
-  },
+  }
+  catch {
+    // Ignore concurrent or already-deleted file errors.
+  }
 }
 
 function throwIfAborted(signal?: AbortSignal) {

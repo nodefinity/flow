@@ -19,6 +19,10 @@ export default {
     clear: 'Clear token',
     clearTitle: 'Clear API token?',
     clearDescription: 'You will need to configure a token again to use AI features.',
+    ttsPlaceholder: 'Enter your Fish Audio API key',
+    ttsDescription: 'Used for AI host voice synthesis (s2.1-pro-free by default). Stored securely on this device only.',
+    ttsClearTitle: 'Clear Fish Audio API key?',
+    ttsClearDescription: 'After clearing, Flow Radio will play music without synthesized host voice.',
   },
   appearance: {
     title: 'Appearance',
