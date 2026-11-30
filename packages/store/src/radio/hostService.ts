@@ -7,12 +7,20 @@ import { HOST_POLICY_V1 } from './hostPolicy'
 const DEFAULT_PLANNING_ATTEMPTS = 2
 const DEFAULT_SYNTHESIS_ATTEMPTS = 2
 
+export type ProgrammeHostDiagnosticEvent
+  = | { type: 'plan-accepted', attempt: number, plan: HostPlan }
+    | { type: 'plan-rejected', attempt: number, reason: string, plan?: HostPlan }
+    | { type: 'plan-fallback-music-only', trackCount: number }
+    | { type: 'interlude-synthesized', index: number, script: string, bytes: number, audioUrl: string }
+    | { type: 'interlude-failed', index: number, attempt: number, script: string, reason: string }
+
 export interface ProgrammeHostOptions {
   planner: HostPlanner
   ttsProvider: TTSProvider
   audioCache: InterludeAudioCache
   planningAttempts?: number
   synthesisAttempts?: number
+  onDiagnostic?: (event: ProgrammeHostDiagnosticEvent) => void
 }
 
 export class InvalidHostPlanError extends Error {
@@ -30,8 +38,8 @@ export function createProgrammeHost(options: ProgrammeHostOptions): ProgrammeHos
     async generateProgramme(request) {
       throwIfAborted(request.signal)
 
-      const plan = await planWithFallback(request, options.planner, planningAttempts)
-      return assembleProgramme(request, plan, options.ttsProvider, options.audioCache, synthesisAttempts)
+      const plan = await planWithFallback(request, options.planner, planningAttempts, options.onDiagnostic)
+      return assembleProgramme(request, plan, options.ttsProvider, options.audioCache, synthesisAttempts, options.onDiagnostic)
     },
   }
 }
@@ -99,21 +107,32 @@ async function planWithFallback(
   request: ProgrammeGenerationRequest,
   planner: HostPlanner,
   attempts: number,
+  onDiagnostic?: (event: ProgrammeHostDiagnosticEvent) => void,
 ): Promise<HostPlan> {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
+    let plan: HostPlan | undefined
     try {
-      const plan = await planner.planProgramme(request)
+      plan = await planner.planProgramme(request)
       throwIfAborted(request.signal)
       validateHostPlan(plan, request)
+      onDiagnostic?.({ type: 'plan-accepted', attempt: attempt + 1, plan })
       return plan
     }
     catch (error) {
       if (isAbortError(error, request.signal))
         throw error
+      onDiagnostic?.({
+        type: 'plan-rejected',
+        attempt: attempt + 1,
+        reason: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+        plan,
+      })
     }
   }
 
-  return createMusicOnlyFallbackPlan(request)
+  const fallback = createMusicOnlyFallbackPlan(request)
+  onDiagnostic?.({ type: 'plan-fallback-music-only', trackCount: fallback.items.length })
+  return fallback
 }
 
 function createMusicOnlyFallbackPlan(request: ProgrammeGenerationRequest): HostPlan {
@@ -159,6 +178,7 @@ async function assembleProgramme(
   ttsProvider: TTSProvider,
   audioCache: InterludeAudioCache,
   synthesisAttempts: number,
+  onDiagnostic?: (event: ProgrammeHostDiagnosticEvent) => void,
 ): Promise<Programme> {
   const trackMap = new Map(request.candidateTracks.map(track => [track.id, track]))
   const programme: Programme = []
@@ -182,6 +202,7 @@ async function assembleProgramme(
         ttsProvider,
         audioCache,
         synthesisAttempts,
+        onDiagnostic,
       )
       if (!audioUrl)
         continue
@@ -206,6 +227,7 @@ async function synthesizeInterlude(
   ttsProvider: TTSProvider,
   audioCache: InterludeAudioCache,
   attempts: number,
+  onDiagnostic?: (event: ProgrammeHostDiagnosticEvent) => void,
 ): Promise<string | null> {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     try {
@@ -217,15 +239,30 @@ async function synthesizeInterlude(
       })
       throwIfAborted(request.signal)
 
-      return await audioCache.materialize({
+      const audioUrl = await audioCache.materialize({
         audio,
         cacheKey: `${request.generationId}-${index}-${attempt}`,
         signal: request.signal,
       })
+      onDiagnostic?.({
+        type: 'interlude-synthesized',
+        index,
+        script,
+        bytes: audio.bytes.byteLength,
+        audioUrl,
+      })
+      return audioUrl
     }
     catch (error) {
       if (isAbortError(error, request.signal))
         throw error
+      onDiagnostic?.({
+        type: 'interlude-failed',
+        index,
+        attempt: attempt + 1,
+        script,
+        reason: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+      })
     }
   }
 

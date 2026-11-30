@@ -19,6 +19,11 @@ const PLAYER_OPTIONS = {
   preferredForwardBufferDuration: 15,
 }
 
+const VOICE_PLAYER_OPTIONS = {
+  ...PLAYER_OPTIONS,
+  updateInterval: 100,
+}
+
 const DUCKED_MUSIC_VOLUME = 0.24
 
 function toExpoSource(source: AudioPlanSource): AudioSource {
@@ -46,7 +51,7 @@ export function ExpoAudioEngine() {
     configureAudioSession()
 
     const musicPlayer = createAudioPlayer(null, PLAYER_OPTIONS)
-    const voicePlayer = createAudioPlayer(null, PLAYER_OPTIONS)
+    const voicePlayer = createAudioPlayer(null, VOICE_PLAYER_OPTIONS)
     let musicSourceKey: string | null = null
     let voiceSourceKey: string | null = null
     let preloadedSourceKey: string | null = null
@@ -98,11 +103,15 @@ export function ExpoAudioEngine() {
       }
 
       if (!layers.voice) {
-        voiceSourceKey = null
+        if (voiceSourceKey !== null) {
+          voiceSourceKey = null
+          usePlaybackStore.getState().resetVoiceProgress()
+        }
         voicePlayer.pause()
       }
       else if (layers.voice.key !== voiceSourceKey) {
         voiceSourceKey = layers.voice.key
+        usePlaybackStore.getState().resetVoiceProgress()
         voicePlayer.replace(toExpoSource(layers.voice))
       }
 
@@ -259,15 +268,23 @@ export function ExpoAudioEngine() {
     })
 
     const voiceStatusSubscription = voicePlayer.addListener('playbackStatusUpdate', (status) => {
-      if (!status.didJustFinish || isHandlingVoiceFinish)
-        return
+      if (status.didJustFinish) {
+        const finalDuration = status.duration > 0 ? status.duration : status.currentTime
+        usePlaybackStore.getState().setVoiceProgress(finalDuration, finalDuration)
+        if (isHandlingVoiceFinish)
+          return
 
-      isHandlingVoiceFinish = true
-      Promise.resolve(handleVoiceFinished()).finally(() => {
-        queueMicrotask(() => {
-          isHandlingVoiceFinish = false
+        isHandlingVoiceFinish = true
+        Promise.resolve(handleVoiceFinished()).finally(() => {
+          queueMicrotask(() => {
+            isHandlingVoiceFinish = false
+          })
         })
-      })
+        return
+      }
+
+      if (status.isLoaded)
+        usePlaybackStore.getState().setVoiceProgress(status.currentTime, status.duration)
     })
 
     const playerSubscription = usePlayerStore.subscribe(syncPlaybackState)

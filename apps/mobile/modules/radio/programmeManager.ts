@@ -1,9 +1,16 @@
 import type { TrackRow } from '@flow/database'
-import type { Channel, Programme, Track } from '@flow/shared'
+import type { Channel, Track } from '@flow/shared'
 import type { ProgrammeHost, ProgrammePlayer } from '@flow/store'
 import { queryCandidateSetFromDB } from '@flow/database'
-import { ProgrammeManager, usePlayerStore } from '@flow/store'
+import {
+  ProgrammeGenerationReason,
+  ProgrammeManager,
+  resolveCandidateTracks,
+  usePlayerStore,
+} from '@flow/store'
 import { Platform } from 'react-native'
+import { createConfiguredRadioHost, MissingRadioCredentialsError } from './configuredHost'
+import { clearInterludeAudioCache } from './interludeAudioCache'
 
 function toTrack(row: TrackRow): Track {
   return {
@@ -21,31 +28,56 @@ function toTrack(row: TrackRow): Track {
   }
 }
 
-const LOCAL_PROGRAMME_TARGET_SECONDS = 30 * 60
-
-const localHost: ProgrammeHost = {
-  async generateProgramme({ candidateTracks }) {
-    const programme: Programme = []
-    let duration = 0
-
-    for (const track of candidateTracks) {
-      if (duration >= LOCAL_PROGRAMME_TARGET_SECONDS)
-        break
-
-      programme.push({ kind: 'track', track })
-      duration += Math.max(0, track.duration)
-    }
-
-    return programme
-  },
-}
-
-async function loadCandidateTracks(channel: Channel) {
+export async function loadCandidateTracks(channel: Channel): Promise<Track[]> {
   if (Platform.OS === 'web')
     return []
 
-  const candidates = await queryCandidateSetFromDB(channel.style)
+  const candidates = await resolveCandidateTracks({
+    style: channel.style,
+    queryByStyle: queryCandidateSetFromDB,
+  })
   return candidates.map(toTrack)
+}
+
+function getActiveInterludeUris(): Set<string> {
+  const uris = new Set<string>()
+  for (const segment of usePlayerStore.getState().programme) {
+    if (segment.kind === 'interlude' && segment.audioUrl)
+      uris.add(segment.audioUrl)
+  }
+  return uris
+}
+
+const configuredRadioHost: ProgrammeHost = {
+  async generateProgramme(request) {
+    if (request.candidateTracks.length === 0) {
+      console.log('[Flow Radio] 候选曲目为空，跳过节目生成')
+      return []
+    }
+
+    if (request.reason === ProgrammeGenerationReason.CHANNEL_ENTRY)
+      await clearInterludeAudioCache({ keepUris: getActiveInterludeUris() })
+
+    const configured = await createConfiguredRadioHost()
+    if (configured.kind === 'missing-credentials')
+      throw new MissingRadioCredentialsError(configured.missing)
+
+    console.log(
+      `[Flow Radio] 开始生成节目 #${request.generationId} (reason=${request.reason}, mode=${configured.kind}, candidates=${request.candidateTracks.length})`,
+    )
+
+    const programme = await configured.host.generateProgramme(request)
+    const interludeCount = programme.filter(segment => segment.kind === 'interlude').length
+    console.log(
+      `[Flow Radio] 节目 #${request.generationId} 组装完成: 共 ${programme.length} 段（含 ${interludeCount} 段口播）\n${
+        programme.map((segment, index) => segment.kind === 'interlude'
+          ? `  [${index}] 🎙️ interlude: "${segment.script}" (${segment.audioUrl})`
+          : `  [${index}] 🎵 track: ${segment.track.title} - ${segment.track.artist} (${Math.round(segment.track.duration)}s)`).join('\n')
+      }`,
+    )
+
+    return programme
+  },
 }
 
 const player: ProgrammePlayer = {
@@ -64,7 +96,7 @@ const player: ProgrammePlayer = {
 }
 
 export const programmeManager = new ProgrammeManager({
-  host: localHost,
+  host: configuredRadioHost,
   player,
   loadCandidateTracks,
 })

@@ -4,9 +4,32 @@ import { useFocusEffect } from 'expo-router'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 import { useColors } from '@/hooks/useColors'
-import { getDeepSeekApiKey, setDeepSeekApiKey } from '@/modules/radio/radioCredentials'
+import {
+  getDeepSeekApiKey,
+  getTTSApiKey,
+  setDeepSeekApiKey,
+  setTTSApiKey,
+} from '@/modules/radio/radioCredentials'
 
-export function AiTokenSetting() {
+interface CredentialBlockProps {
+  providerName: string
+  placeholder: string
+  description: string
+  clearTitle: string
+  clearDescription: string
+  loadKey: () => Promise<string | null>
+  saveKeyToStore: (value: string) => Promise<void>
+}
+
+function CredentialBlock({
+  providerName,
+  placeholder,
+  description,
+  clearTitle,
+  clearDescription,
+  loadKey,
+  saveKeyToStore,
+}: CredentialBlockProps) {
   const colors = useColors()
   const { t } = useTranslation()
   const [apiKey, setApiKey] = useState('')
@@ -27,7 +50,7 @@ export function AiTokenSetting() {
     setLoadFailed(false)
     setError(null)
 
-    getDeepSeekApiKey()
+    loadKey()
       .then((savedKey) => {
         if (active)
           setHasSavedKey(Boolean(savedKey?.trim()))
@@ -46,7 +69,7 @@ export function AiTokenSetting() {
     return () => {
       active = false
     }
-  }, [reloadIndex, t])
+  }, [loadKey, reloadIndex, t])
 
   useFocusEffect(useCallback(() => {
     return () => {
@@ -66,7 +89,7 @@ export function AiTokenSetting() {
     setFeedback(null)
 
     try {
-      await setDeepSeekApiKey(value)
+      await saveKeyToStore(value)
       setHasSavedKey(Boolean(value.trim()))
       setApiKey('')
       setIsVisible(false)
@@ -83,7 +106,7 @@ export function AiTokenSetting() {
   }
 
   const confirmClear = () => {
-    Alert.alert(t('setting.ai.clearTitle'), t('setting.ai.clearDescription'), [
+    Alert.alert(clearTitle, clearDescription, [
       { text: t('common.cancel'), style: 'cancel' },
       { text: t('setting.ai.clear'), style: 'destructive', onPress: () => void saveKey('') },
     ])
@@ -92,7 +115,7 @@ export function AiTokenSetting() {
   return (
     <View style={styles.content}>
       <View style={styles.providerRow}>
-        <Text style={[styles.label, { color: colors.foreground }]}>DeepSeek</Text>
+        <Text style={[styles.label, { color: colors.foreground }]}>{providerName}</Text>
         {isLoading
           ? <ActivityIndicator size="small" color={colors.primary} />
           : (
@@ -104,7 +127,7 @@ export function AiTokenSetting() {
       <Text style={[styles.label, { color: colors.foreground }]}>{t('setting.ai.token')}</Text>
       <View style={[styles.inputRow, { backgroundColor: colors.background, borderColor: colors.border }]}>
         <TextInput
-          accessibilityLabel={t('setting.ai.token')}
+          accessibilityLabel={`${providerName} ${t('setting.ai.token')}`}
           autoCapitalize="none"
           autoComplete="off"
           autoCorrect={false}
@@ -119,7 +142,7 @@ export function AiTokenSetting() {
             if (apiKey.trim())
               void saveKey(apiKey)
           }}
-          placeholder={t(hasSavedKey ? 'setting.ai.replacePlaceholder' : 'setting.ai.placeholder')}
+          placeholder={hasSavedKey ? t('setting.ai.replacePlaceholder') : placeholder}
           placeholderTextColor={colors.mutedForeground}
           returnKeyType="done"
           secureTextEntry={!isVisible}
@@ -139,7 +162,7 @@ export function AiTokenSetting() {
           <Ionicons name={isVisible ? 'eye-off-outline' : 'eye-outline'} size={20} color={colors.mutedForeground} />
         </Pressable>
       </View>
-      <Text style={[styles.description, { color: colors.mutedForeground }]}>{t('setting.ai.description')}</Text>
+      <Text style={[styles.description, { color: colors.mutedForeground }]}>{description}</Text>
       {(error || feedback) && (
         <Text accessibilityLiveRegion="polite" style={[styles.description, { color: error ? colors.destructive : colors.primary }]}>
           {error || feedback}
@@ -170,8 +193,38 @@ export function AiTokenSetting() {
   )
 }
 
+export function AiTokenSetting() {
+  const colors = useColors()
+  const { t } = useTranslation()
+
+  return (
+    <View>
+      <CredentialBlock
+        providerName="DeepSeek"
+        placeholder={t('setting.ai.placeholder')}
+        description={t('setting.ai.description')}
+        clearTitle={t('setting.ai.clearTitle')}
+        clearDescription={t('setting.ai.clearDescription')}
+        loadKey={getDeepSeekApiKey}
+        saveKeyToStore={setDeepSeekApiKey}
+      />
+      <View style={[styles.divider, { backgroundColor: colors.border }]} />
+      <CredentialBlock
+        providerName="Fish Audio"
+        placeholder={t('setting.ai.ttsPlaceholder')}
+        description={t('setting.ai.ttsDescription')}
+        clearTitle={t('setting.ai.ttsClearTitle')}
+        clearDescription={t('setting.ai.ttsClearDescription')}
+        loadKey={getTTSApiKey}
+        saveKeyToStore={setTTSApiKey}
+      />
+    </View>
+  )
+}
+
 const styles = StyleSheet.create({
   content: { padding: 16, gap: 10 },
+  divider: { height: StyleSheet.hairlineWidth, marginHorizontal: 16 },
   providerRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 },
   label: { fontSize: 15 },
   status: { fontSize: 12 },

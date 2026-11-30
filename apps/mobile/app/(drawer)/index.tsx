@@ -1,9 +1,18 @@
-import type { Channel, ChatMessage } from '@flow/shared'
+import type { Channel, ChatMessage, Segment } from '@flow/shared'
 import type { ComponentProps } from 'react'
 import type { ListRenderItemInfo } from 'react-native'
 import Ionicons from '@expo/vector-icons/Ionicons'
 import { formatDuration, HostVoice, useTranslation } from '@flow/shared'
-import { onSegmentEnd, onSegmentStart, PlaybackMode, TextChatErrorCode, useChatTimelineStore, useDisplayTrack, usePlaybackStore, usePlayerStore } from '@flow/store'
+import {
+  getSyncedInterludeScript,
+  onSegmentEnd,
+  onSegmentStart,
+  PlaybackMode,
+  useChatTimelineStore,
+  useDisplayTrack,
+  usePlaybackStore,
+  usePlayerStore,
+} from '@flow/store'
 import { DrawerActions } from '@react-navigation/native'
 import { Image } from 'expo-image'
 import { LinearGradient } from 'expo-linear-gradient'
@@ -15,7 +24,7 @@ import { KeyboardAvoidingView } from 'react-native-keyboard-controller'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useColors } from '@/hooks/useColors'
 import { programmeManager } from '@/modules/radio/programmeManager'
-import { useRadioChat } from '@/modules/radio/use-radio-chat'
+import { InterventionNotice, RadioStatus, useRadioSession } from '@/modules/radio/use-radio-session'
 
 const DEFAULT_CHANNEL: Channel = {
   id: 0,
@@ -67,7 +76,7 @@ function IconButton({
     >
       <Ionicons
         name={icon}
-        size={21}
+        size={size <= 38 ? 19 : 21}
         color={colors.heroForeground}
       />
     </Pressable>
@@ -125,13 +134,30 @@ export default function RadioScreen() {
   const colors = useColors()
   const navigation = useNavigation()
   const router = useRouter()
-  const { t, i18n } = useTranslation()
-  const { inputText, setInputText, isSending, errorCode, streamingReply, submit, retry } = useRadioChat(i18n.language)
+  const { t } = useTranslation()
+  const {
+    status,
+    missingCredentials,
+    isMusicOnly,
+    voiceUpgradeAvailable,
+    inputText,
+    setInputText,
+    isSubmitting,
+    interventionNotice,
+    loadChannel,
+    submitIntervention,
+    skipSegment,
+  } = useRadioSession(DEFAULT_CHANNEL)
   const insets = useSafeAreaInsets()
   const { width } = useWindowDimensions()
   const displayTrack = useDisplayTrack()
+  const playbackMode = usePlayerStore.use.playbackMode()
+  const programme = usePlayerStore.use.programme()
+  const nowPlayingSegmentIndex = usePlayerStore.use.nowPlayingSegmentIndex()
   const isPlaying = usePlayerStore.use.isPlaying()
   const position = usePlaybackStore.use.position()
+  const voicePosition = usePlaybackStore.use.voicePosition()
+  const voiceDuration = usePlaybackStore.use.voiceDuration()
 
   const messages = useChatTimelineStore(state => state.messages)
   const appendMessage = useChatTimelineStore(state => state.appendMessage)
@@ -139,6 +165,18 @@ export default function RadioScreen() {
   const [isComposerFocused, setIsComposerFocused] = useState(false)
   const listRef = useRef<FlatList<ChatMessage>>(null)
   const inputRef = useRef<TextInput>(null)
+  const committedInterludesRef = useRef(new WeakSet<Segment>())
+
+  const activeSegment = playbackMode === PlaybackMode.RADIO
+    ? programme[nowPlayingSegmentIndex]
+    : undefined
+  const activeInterlude = activeSegment?.kind === 'interlude' ? activeSegment : null
+
+  const syncedInterludeScript = useMemo(() => {
+    if (!activeInterlude)
+      return ''
+    return getSyncedInterludeScript(activeInterlude.script, voicePosition, voiceDuration)
+  }, [activeInterlude, voicePosition, voiceDuration])
 
   useEffect(() => {
     return onSegmentStart((segment, index) => {
@@ -152,26 +190,40 @@ export default function RadioScreen() {
       }
 
       if (segment.kind === 'track') {
+        console.log(`[Flow Radio] 播放段落 [${index + 1}/${playerState.programme.length}] 🎵 ${segment.track.title} - ${segment.track.artist}`)
         appendMessage({ type: 'now-playing', track: segment.track, timestamp: Date.now() })
-        return
       }
-
-      appendMessage({ type: 'interlude', script: segment.script, timestamp: Date.now() })
+      else {
+        console.log(`[Flow Radio] 播放段落 [${index + 1}/${playerState.programme.length}] 🎙️ "${segment.script}" (${segment.audioUrl})`)
+      }
     })
   }, [appendMessage])
 
   useEffect(() => {
-    return onSegmentEnd((segment, index) => programmeManager.onSegmentEnd(segment, index))
-  }, [])
+    return onSegmentEnd((segment, index) => {
+      if (segment.kind === 'interlude' && !committedInterludesRef.current.has(segment)) {
+        committedInterludesRef.current.add(segment)
+        appendMessage({ type: 'interlude', script: segment.script, timestamp: Date.now() })
+      }
+      programmeManager.onSegmentEnd(segment, index)
+    })
+  }, [appendMessage])
 
-  const trackTitle = displayTrack?.title || '正在准备今晚的节目'
+  const trackTitle = displayTrack?.title || t('home.radio.preparingTitle')
   const duration = displayTrack?.duration ?? 0
   const playbackProgress = duration > 0 ? Math.min(position / duration, 1) : 0
   const trackArtist = useMemo(() => {
     if (!displayTrack)
-      return 'Host 正在从你的音乐里挑选'
+      return t('home.radio.preparingSubtitle')
     return [displayTrack.artist, displayTrack.album].filter(Boolean).join(' · ') || DEFAULT_CHANNEL.name
-  }, [displayTrack])
+  }, [displayTrack, t])
+
+  const canControlPlayback = Boolean(displayTrack) || Boolean(activeInterlude)
+  const canSkipSegment = playbackMode === PlaybackMode.RADIO && programme.length > 0
+  const composerDisabled = isSubmitting
+    || status === RadioStatus.LOADING
+    || status === RadioStatus.MISSING_CREDENTIALS
+    || status === RadioStatus.EMPTY_LIBRARY
 
   const handlePlayPause = useCallback(() => {
     const { pause, play } = usePlayerStore.getState()
@@ -266,18 +318,29 @@ export default function RadioScreen() {
               />
               <Artwork artwork={displayTrack?.artwork} colors={colors} compact size={58} />
               <View style={styles.playerCopy}>
-                <Text style={[styles.nowPlayingLabel, { color: colors.primary }]}>正在播放</Text>
+                <Text style={[styles.nowPlayingLabel, { color: colors.primary }]}>
+                  {activeInterlude ? t('home.radio.hostSpeaking') : t('home.radio.nowPlaying')}
+                </Text>
                 <Text style={[styles.miniTrackTitle, { color: colors.heroForeground }]} numberOfLines={1}>{trackTitle}</Text>
                 <Text style={[styles.miniTrackArtist, { color: colors.heroMuted }]} numberOfLines={1}>{trackArtist}</Text>
               </View>
               <IconButton
-                accessibilityLabel={isPlaying ? '暂停 Channel' : '播放 Channel'}
+                accessibilityLabel={isPlaying ? t('home.radio.pauseChannel') : t('home.radio.playChannel')}
                 colors={colors}
-                disabled={!displayTrack}
+                disabled={!canControlPlayback}
                 icon={isPlaying ? 'pause' : 'play'}
                 onPress={handlePlayPause}
                 size={42}
               />
+              {canSkipSegment && (
+                <IconButton
+                  accessibilityLabel={t('home.radio.skipSegment')}
+                  colors={colors}
+                  icon="play-skip-forward"
+                  onPress={skipSegment}
+                  size={36}
+                />
+              )}
             </View>
 
             <View style={styles.miniProgressArea}>
@@ -292,6 +355,27 @@ export default function RadioScreen() {
           </View>
 
           <View style={styles.chatPanel}>
+            {status === RadioStatus.READY && isMusicOnly && (
+              <View style={[styles.noticeBanner, { backgroundColor: colors.secondary, borderColor: colors.border }]}>
+                <Text style={[styles.noticeText, { color: colors.mutedForeground }]}>
+                  {t('home.radio.musicOnlyNotice')}
+                </Text>
+                <Pressable accessibilityRole="button" onPress={() => router.navigate('/setting')} style={styles.noticeAction}>
+                  <Text style={[styles.noticeActionText, { color: colors.primary }]}>{t('home.radio.openSettings')}</Text>
+                </Pressable>
+              </View>
+            )}
+            {status === RadioStatus.READY && voiceUpgradeAvailable && (
+              <View style={[styles.noticeBanner, { backgroundColor: colors.secondary, borderColor: colors.border }]}>
+                <Text style={[styles.noticeText, { color: colors.mutedForeground }]}>
+                  {t('home.radio.voiceReadyUpgrade')}
+                </Text>
+                <Pressable accessibilityRole="button" onPress={() => void loadChannel()} style={styles.noticeAction}>
+                  <Text style={[styles.noticeActionText, { color: colors.primary }]}>{t('home.radio.regenerateVoice')}</Text>
+                </Pressable>
+              </View>
+            )}
+
             <FlatList
               ref={listRef}
               data={messages}
@@ -304,39 +388,110 @@ export default function RadioScreen() {
               ItemSeparatorComponent={() => <View style={{ height: 12 }} />}
               ListFooterComponent={(
                 <View style={styles.chatFeedback}>
-                  {streamingReply !== '' && (
-                    <View style={styles.turnRow}>
-                      <View style={[styles.chatBubble, { backgroundColor: colors.secondary }]}>
-                        <Text style={[styles.turnText, { color: colors.foreground }]}>{streamingReply}</Text>
+                  {activeInterlude && (
+                    <View accessibilityLiveRegion="polite" style={styles.hostMessageRow}>
+                      <View style={[styles.messageAvatar, { backgroundColor: colors.primarySoft }]}>
+                        <Ionicons name="sparkles" size={14} color={colors.primary} />
+                      </View>
+                      <View style={styles.messageColumn}>
+                        <View style={[styles.chatBubble, styles.hostBubble, { backgroundColor: colors.secondary }]}>
+                          {syncedInterludeScript
+                            ? (
+                                <Text style={[styles.hostMessageText, { color: colors.foreground }]}>
+                                  {syncedInterludeScript}
+                                  {isPlaying && syncedInterludeScript.length < activeInterlude.script.length ? '▍' : ''}
+                                </Text>
+                              )
+                            : (
+                                <View style={styles.sendingRow}>
+                                  <ActivityIndicator size="small" color={colors.primary} />
+                                  <Text style={[styles.hostMessageText, { color: colors.mutedForeground }]}>
+                                    {t('home.radio.speakingPending')}
+                                  </Text>
+                                </View>
+                              )}
+                        </View>
                       </View>
                     </View>
                   )}
-                  {isSending && (
+
+                  {status === RadioStatus.LOADING && (
                     <View accessibilityLiveRegion="polite" style={styles.sendingRow}>
                       <ActivityIndicator size="small" color={colors.primary} />
-                      <Text style={{ color: colors.mutedForeground }}>{t('home.chat.sending')}</Text>
+                      <Text style={{ color: colors.mutedForeground }}>{t('home.radio.loadingProgramme')}</Text>
                     </View>
                   )}
-                  {errorCode && (
-                    <View accessibilityLiveRegion="polite" style={styles.chatFeedback}>
-                      <Text style={[styles.turnText, { color: colors.foreground }]}>{t(`home.chat.errors.${errorCode}`)}</Text>
+
+                  {status === RadioStatus.MISSING_CREDENTIALS && (
+                    <View accessibilityLiveRegion="polite" style={[styles.statusCard, { backgroundColor: colors.secondary, borderColor: colors.border }]}>
+                      <Text style={[styles.turnText, { color: colors.foreground }]}>
+                        {t(missingCredentials === 'deepseek' ? 'home.radio.missingDeepSeek' : 'home.radio.missingCredentials')}
+                      </Text>
                       <View style={styles.sendingRow}>
                         <Pressable accessibilityRole="button" onPress={() => router.navigate('/setting')} style={styles.feedbackButton}>
-                          <Text style={{ color: colors.primary }}>{t('home.chat.configure')}</Text>
+                          <Text style={{ color: colors.primary, fontWeight: '600' }}>{t('home.radio.openSettings')}</Text>
                         </Pressable>
-                        {errorCode !== TextChatErrorCode.MISSING_TOKEN && (
-                          <Pressable accessibilityRole="button" onPress={retry} style={styles.feedbackButton}>
-                            <Text style={{ color: colors.primary }}>{t('home.chat.retry')}</Text>
-                          </Pressable>
-                        )}
                       </View>
+                    </View>
+                  )}
+
+                  {status === RadioStatus.EMPTY_LIBRARY && (
+                    <View accessibilityLiveRegion="polite" style={[styles.statusCard, { backgroundColor: colors.secondary, borderColor: colors.border }]}>
+                      <Text style={[styles.turnText, { color: colors.foreground }]}>{t('home.radio.emptyLibrary')}</Text>
+                      <View style={styles.sendingRow}>
+                        <Pressable accessibilityRole="button" onPress={() => router.navigate('/setting')} style={styles.feedbackButton}>
+                          <Text style={{ color: colors.primary, fontWeight: '600' }}>{t('home.radio.scanMusic')}</Text>
+                        </Pressable>
+                        <Pressable accessibilityRole="button" onPress={() => void loadChannel()} style={styles.feedbackButton}>
+                          <Text style={{ color: colors.primary }}>{t('home.radio.retry')}</Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  )}
+
+                  {status === RadioStatus.ERROR && (
+                    <View accessibilityLiveRegion="polite" style={[styles.statusCard, { backgroundColor: colors.secondary, borderColor: colors.border }]}>
+                      <Text style={[styles.turnText, { color: colors.foreground }]}>{t('home.radio.loadError')}</Text>
+                      <View style={styles.sendingRow}>
+                        <Pressable accessibilityRole="button" onPress={() => void loadChannel()} style={styles.feedbackButton}>
+                          <Text style={{ color: colors.primary, fontWeight: '600' }}>{t('home.radio.retry')}</Text>
+                        </Pressable>
+                        <Pressable accessibilityRole="button" onPress={() => router.navigate('/setting')} style={styles.feedbackButton}>
+                          <Text style={{ color: colors.primary }}>{t('home.radio.openSettings')}</Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  )}
+
+                  {isSubmitting && (
+                    <View accessibilityLiveRegion="polite" style={styles.sendingRow}>
+                      <ActivityIndicator size="small" color={colors.primary} />
+                      <Text style={{ color: colors.mutedForeground }}>{t('home.radio.planningIntervention')}</Text>
+                    </View>
+                  )}
+
+                  {interventionNotice === InterventionNotice.QUEUED && (
+                    <View accessibilityLiveRegion="polite" style={styles.sendingRow}>
+                      <Ionicons name="checkmark-circle-outline" size={16} color={colors.primary} />
+                      <Text style={[styles.noticeText, { color: colors.mutedForeground }]}>
+                        {t('home.radio.interventionQueued')}
+                      </Text>
+                    </View>
+                  )}
+
+                  {interventionNotice === InterventionNotice.FAILED && (
+                    <View accessibilityLiveRegion="polite" style={styles.sendingRow}>
+                      <Ionicons name="alert-circle-outline" size={16} color={colors.destructive} />
+                      <Text style={[styles.noticeText, { color: colors.destructive }]}>
+                        {t('home.radio.interventionFailed')}
+                      </Text>
                     </View>
                   )}
                 </View>
               )}
               onContentSizeChange={() => {
-                if (messages.length > 0)
-                  listRef.current?.scrollToEnd({ animated: streamingReply === '' })
+                if (messages.length > 0 || activeInterlude)
+                  listRef.current?.scrollToEnd({ animated: !activeInterlude })
               }}
             />
           </View>
@@ -358,14 +513,14 @@ export default function RadioScreen() {
             <TextInput
               ref={inputRef}
               value={inputText}
-              editable={!isSending}
+              editable={!composerDisabled}
               maxLength={2000}
-              accessibilityLabel="输入你想听的内容"
+              accessibilityLabel={t('home.radio.inputLabel')}
               onBlur={() => setIsComposerFocused(false)}
               onChangeText={setInputText}
               onFocus={() => setIsComposerFocused(true)}
-              onSubmitEditing={submit}
-              placeholder="想听什么，直接说…"
+              onSubmitEditing={() => void submitIntervention()}
+              placeholder={t('home.radio.inputPlaceholder')}
               placeholderTextColor={colors.mutedForeground}
               returnKeyType="send"
               selectionColor={colors.primary}
@@ -373,12 +528,12 @@ export default function RadioScreen() {
             />
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={t(isSending ? 'home.chat.sending' : 'home.chat.send')}
-              accessibilityState={{ disabled: isSending }}
-              disabled={isSending}
+              accessibilityLabel={t(isSubmitting ? 'home.radio.planningIntervention' : 'home.chat.send')}
+              accessibilityState={{ disabled: composerDisabled }}
+              disabled={composerDisabled}
               hitSlop={4}
-              onPress={() => inputText.trim() ? submit() : inputRef.current?.focus()}
-              style={({ pressed }) => [styles.sendButton, { backgroundColor: colors.primary, opacity: isSending ? 0.45 : pressed ? 0.72 : 1 }]}
+              onPress={() => inputText.trim() ? void submitIntervention() : inputRef.current?.focus()}
+              style={({ pressed }) => [styles.sendButton, { backgroundColor: colors.primary, opacity: composerDisabled ? 0.45 : pressed ? 0.72 : 1 }]}
             >
               <Ionicons name="arrow-up" size={19} color={colors.primaryForeground} />
             </Pressable>
@@ -413,9 +568,14 @@ const styles = StyleSheet.create({
   timeText: { fontSize: 8, fontWeight: '600', fontVariant: ['tabular-nums'] },
   iconButton: { borderWidth: StyleSheet.hairlineWidth, borderRadius: 999, alignItems: 'center', justifyContent: 'center' },
   chatPanel: { flex: 1, minHeight: 0, paddingHorizontal: 18, paddingTop: 10 },
-  chatFeedback: { gap: 8, paddingTop: 8 },
+  noticeBanner: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10, paddingHorizontal: 12, paddingVertical: 10, borderRadius: 14, borderWidth: StyleSheet.hairlineWidth, marginBottom: 10 },
+  noticeText: { flex: 1, fontSize: 12, lineHeight: 18 },
+  noticeAction: { paddingVertical: 4, paddingHorizontal: 6 },
+  noticeActionText: { fontSize: 12, fontWeight: '600' },
+  statusCard: { padding: 14, borderRadius: 16, borderWidth: StyleSheet.hairlineWidth, gap: 6 },
+  chatFeedback: { gap: 10, paddingTop: 10 },
   sendingRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  feedbackButton: { minHeight: 44, justifyContent: 'center', paddingHorizontal: 8 },
+  feedbackButton: { minHeight: 40, justifyContent: 'center', paddingHorizontal: 8 },
   timelineContent: { paddingTop: 8, paddingBottom: 18 },
   emptyTimeline: { flexGrow: 1 },
   timelineTrack: { minHeight: 48, paddingHorizontal: 10, borderRadius: 16, flexDirection: 'row', alignItems: 'center', gap: 9 },
